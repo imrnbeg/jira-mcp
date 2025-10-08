@@ -3,6 +3,8 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { fetch } from "undici";
 import { loadEnvFile } from "./load-env.js";
+import { CoralogixClient } from "./coralogix-client.js";
+import { QUERY_CONFIG, SEARCH_WINDOW_CONFIG, SERVICE_KEYWORD_MAPPINGS, IDENTIFIER_PATTERNS, KNOWN_SUBSYSTEMS } from "./coralogix-config.js";
 
 // Load environment variables from .env file silently
 loadEnvFile('/Users/imranbeg/mcp-get-server/.env');
@@ -11,6 +13,11 @@ loadEnvFile('/Users/imranbeg/mcp-get-server/.env');
 const JIRA_URL = process.env.JIRA_URL;
 const JIRA_EMAIL = process.env.JIRA_EMAIL;
 const JIRA_API_TOKEN = process.env.JIRA_API_TOKEN;
+const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
+
+// Coralogix configuration from environment variables
+const CORALOGIX_API_KEY = process.env.CORALOGIX_API_KEY;
+const CORALOGIX_URL = process.env.CORALOGIX_URL;
 
 if (!JIRA_URL || !JIRA_EMAIL || !JIRA_API_TOKEN) {
   console.error("Missing required Jira environment variables:");
@@ -141,6 +148,203 @@ ${cleanDescription}
         isError: true,
       };
     }
+  }
+);
+
+// Initialize Coralogix client if env is present
+let coralogix: CoralogixClient | null = null;
+if (CORALOGIX_API_KEY && CORALOGIX_URL) {
+  coralogix = new CoralogixClient(CORALOGIX_API_KEY, CORALOGIX_URL);
+} else {
+  // eslint-disable-next-line no-console
+  console.warn("Coralogix not configured. Set CORALOGIX_API_KEY and CORALOGIX_URL to enable Coralogix tools.");
+}
+
+// Coralogix: query logs directly
+mcp.registerTool(
+  "coralogix_query_logs",
+  {
+    title: "Coralogix: Query Logs",
+    description: "Query Coralogix logs by subsystems and simple filters over a time window.",
+    inputSchema: {
+      subsystems: z.array(z.string()).describe("Subsystem names to filter (service names). Use list_coralogix_subsystems for full list."),
+      filters: z.array(z.string()).default([]).describe("List of simple DataPrime filter expressions without 'filter' prefix, e.g. $d ~~ 'ORD-123'."),
+      hoursBack: z.number().int().min(1).max(SEARCH_WINDOW_CONFIG.max_hours_back).optional().describe("How many hours back from now (default 168)."),
+      hoursWindow: z.number().int().min(1).max(SEARCH_WINDOW_CONFIG.max_hours_back).optional().describe("Window size in hours (default equals hoursBack)."),
+    },
+  },
+  async (args: { subsystems: string[]; filters?: string[]; hoursBack?: number; hoursWindow?: number }) => {
+    if (!coralogix) {
+      return { content: [{ type: "text", text: "Coralogix is not configured. Please set CORALOGIX_API_KEY and CORALOGIX_URL." }], isError: true };
+    }
+    const now = new Date();
+    const back = args.hoursBack ?? SEARCH_WINDOW_CONFIG.default_hours_back;
+    const win = args.hoursWindow ?? back;
+    const start = new Date(now.getTime() - win * 60 * 60 * 1000);
+    const filters = (args.filters ?? []).slice(0, QUERY_CONFIG.max_filters).map((f) => ({ filter: f }));
+    const res = await coralogix.queryLogs({ subsystems: args.subsystems.slice(0, QUERY_CONFIG.max_subsystems), filters, startTime: start, endTime: now, fetchImpl: fetch });
+    if ('error' in res) {
+      return { content: [{ type: "text", text: `Failed to query Coralogix: ${res.error}` }], isError: true };
+    }
+    return {
+      content: [{ type: "text", text: `Found ${res.results.length} logs. QueryId: ${res.queryId ?? 'n/a'}` }],
+      structuredContent: { query: res.query, queryId: res.queryId, startTime: res.startTime.toISOString(), endTime: res.endTime.toISOString(), results: res.results },
+    };
+  }
+);
+
+// Utility: list known subsystems (cached reference list)
+mcp.registerTool(
+  "list_coralogix_subsystems",
+  {
+    title: "Coralogix: List Known Subsystems",
+    description: "Return the canonical list of subsystems available (reference list).",
+    inputSchema: {},
+  },
+  async () => {
+    return {
+      content: [{ type: 'text', text: `Known subsystems: ${KNOWN_SUBSYSTEMS.length}` }],
+      structuredContent: { total: KNOWN_SUBSYSTEMS.length, subsystems: KNOWN_SUBSYSTEMS },
+    };
+  }
+);
+
+// Coralogix: build simple filters from identifiers/keywords
+mcp.registerTool(
+  "coralogix_query_by_context",
+  {
+    title: "Coralogix: Query by Context",
+    description: "Build filters from identifiers or keywords, then query subsystems. Provide identifiers or keywords (strings).",
+    inputSchema: {
+      subsystems: z.array(z.string()).describe("Subsystem names to search."),
+      identifiers: z.array(z.string()).default([]).describe("Exact identifiers like UCC, orderId, requestId; each becomes $d ~~ 'value'."),
+      keywords: z.array(z.string()).default([]).describe("Free-text keywords; each becomes $d ~~ 'value'."),
+      hoursBack: z.number().int().min(1).max(SEARCH_WINDOW_CONFIG.max_hours_back).optional().describe("How many hours back from now."),
+    },
+  },
+  async (args: { subsystems: string[]; identifiers?: string[]; keywords?: string[]; hoursBack?: number }) => {
+    if (!coralogix) {
+      return { content: [{ type: "text", text: "Coralogix is not configured. Please set CORALOGIX_API_KEY and CORALOGIX_URL." }], isError: true };
+    }
+    const filtersRaw = [...(args.identifiers ?? []), ...(args.keywords ?? [])]
+      .filter(Boolean)
+      .map((v) => `$d ~~ '${String(v).replace(/'/g, "\\'")}'`);
+    const now = new Date();
+    const back = args.hoursBack ?? SEARCH_WINDOW_CONFIG.default_hours_back;
+    const start = new Date(now.getTime() - back * 60 * 60 * 1000);
+    const filters = filtersRaw.slice(0, QUERY_CONFIG.max_filters).map((f) => ({ filter: f }));
+    const res = await coralogix.queryLogs({ subsystems: args.subsystems.slice(0, QUERY_CONFIG.max_subsystems), filters, startTime: start, endTime: now, fetchImpl: fetch });
+    if ('error' in res) {
+      return { content: [{ type: "text", text: `Failed to query Coralogix: ${res.error}` }], isError: true };
+    }
+    return {
+      content: [{ type: "text", text: `Found ${res.results.length} logs. QueryId: ${res.queryId ?? 'n/a'}` }],
+      structuredContent: { query: res.query, queryId: res.queryId, startTime: res.startTime.toISOString(), endTime: res.endTime.toISOString(), results: res.results },
+    };
+  }
+);
+
+// Orchestrator: Analyze a Jira issue using Coralogix logs and optional AI summary
+mcp.registerTool(
+  "analyze_jira_issue",
+  {
+    title: "Analyze Jira Issue",
+    description: "Fetch Jira issue, derive identifiers and subsystems, query Coralogix logs, and return an analysis summary.",
+    inputSchema: {
+      issueKey: z.string().describe("Jira issue key, e.g., PROJ-123"),
+      hoursBack: z.number().int().min(1).max(SEARCH_WINDOW_CONFIG.max_hours_back).optional().describe("Hours back for log search (default 168)"),
+    },
+  },
+  async (args: { issueKey: string; hoursBack?: number }) => {
+    // 1) Fetch Jira issue
+    const issueResp = await fetch(`${JIRA_URL}/rest/api/3/issue/${args.issueKey}`, { method: 'GET', headers: getJiraHeaders() });
+    if (!issueResp.ok) {
+      const t = await issueResp.text();
+      return { content: [{ type: 'text', text: `Failed to fetch Jira issue: ${issueResp.status} ${issueResp.statusText}\n${t}` }], isError: true };
+    }
+    const issue = await issueResp.json() as any;
+    const fields = issue.fields ?? {};
+    const summary: string = fields.summary ?? '';
+    const descriptionRaw = fields.description ?? '';
+    const description = typeof descriptionRaw === 'string' ? descriptionRaw : JSON.stringify(descriptionRaw);
+
+    // 2) Extract identifiers and keywords from summary+description
+    const text = `${summary}\n${description}`;
+    const identifiers: string[] = [];
+    Object.values(IDENTIFIER_PATTERNS).forEach(p => {
+      const m = text.match(p.pattern);
+      if (m && m[1] && p.validation(m[1])) identifiers.push(m[1]);
+    });
+    // Keywords -> subsystems via SERVICE_KEYWORD_MAPPINGS
+    const lower = text.toLowerCase();
+    const subsystemCandidates = new Set<string>();
+    Object.values(SERVICE_KEYWORD_MAPPINGS).forEach(cfg => {
+      if (cfg.keywords.some(k => lower.includes(k))) {
+        cfg.servicePatterns.forEach(s => subsystemCandidates.add(s));
+      }
+    });
+
+    // Filter against canonical known subsystems to avoid querying invalid names
+    const subsystems = Array.from(subsystemCandidates)
+      .filter(s => KNOWN_SUBSYSTEMS.includes(s))
+      .slice(0, QUERY_CONFIG.max_subsystems);
+    const filters = identifiers.slice(0, QUERY_CONFIG.max_filters).map(v => ({ filter: `$d ~~ '${v.replace(/'/g, "\\'")}'` }));
+
+    if (!coralogix) {
+      return { content: [{ type: 'text', text: `Coralogix not configured. Extracted subsystems: ${subsystems.join(', ') || 'none'}; identifiers: ${identifiers.join(', ') || 'none'}` }], structuredContent: { subsystems, identifiers } };
+    }
+
+    // 3) Query Coralogix within window
+    const now = new Date();
+    const hoursBack = args.hoursBack ?? SEARCH_WINDOW_CONFIG.default_hours_back;
+    const start = new Date(now.getTime() - hoursBack * 60 * 60 * 1000);
+    const cq = await coralogix.queryLogs({ subsystems, filters, startTime: start, endTime: now, fetchImpl: fetch });
+    if ('error' in cq) {
+      return { content: [{ type: 'text', text: `Coralogix query failed: ${cq.error}` }], isError: true };
+    }
+
+    // 4) Build basic analysis (non-AI)
+    const totalLogs = cq.results.length;
+    const sample = cq.results.slice(0, 5).map((r, i) => `#${i+1} [${r.timestamp}] [${r.severity}] [${r.service}] ${r.message.slice(0, 200)}`).join('\n');
+
+    let aiSummary: string | null = null;
+    if (OPENAI_API_KEY) {
+      try {
+        const prompt = `Analyze these logs for Jira issue ${issue.key}. Issue summary: ${summary}. Description: ${description.slice(0, 800)}.\nReturn: Log Summary; Root Cause; Impact; Recommendation.`;
+        const messages = [{ role: 'user', content: `${prompt}\n\nLogs:\n${cq.results.slice(0, 20).map((l, i) => `Log ${i+1}: [${l.timestamp}] [${l.service}] ${l.message.slice(0, 300)}`).join('\n')}` }];
+        const aiResp = await fetch('https://api.openai.com/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${OPENAI_API_KEY}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'gpt-4o-mini', messages, temperature: 0.3, max_tokens: 800 }),
+        });
+        if (aiResp.ok) {
+          const j: any = await aiResp.json();
+          aiSummary = j?.choices?.[0]?.message?.content ?? null;
+        }
+      } catch { /* ignore AI errors */ }
+    }
+
+    const textSummary = [
+      `Issue ${issue.key}: ${summary}`,
+      `Subsystems: ${subsystems.join(', ') || 'none'}`,
+      `Identifiers: ${identifiers.join(', ') || 'none'}`,
+      `Logs found: ${totalLogs}`,
+      sample ? `\nSample logs:\n${sample}` : ''
+    ].filter(Boolean).join('\n');
+
+    return {
+      content: [{ type: 'text', text: aiSummary ?? textSummary }],
+      structuredContent: {
+        issueKey: issue.key,
+        summary,
+        subsystems,
+        identifiers,
+        query: cq.query,
+        queryId: cq.queryId,
+        results: cq.results,
+        aiSummary: aiSummary ?? undefined,
+      },
+    };
   }
 );
 

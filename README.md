@@ -74,9 +74,20 @@ loadEnvFile('/Users/imranbeg/mcp-get-server/.env');
 - **macOS/Linux**: `/full/path/to/your/jira-mcp/.env`
 - **Windows**: `C:\\full\\path\\to\\your\\jira-mcp\\.env`
 
-### 3. Rebuild After Path Update
+### 3. Coralogix (optional)
 
-After updating the path, rebuild the project:
+If you want Coralogix log search tools, add these to your `.env`:
+
+```
+CORALOGIX_API_KEY=your_dataprime_api_token
+CORALOGIX_URL=https://dataprime.coralogix.com/api/v1/query
+```
+
+If not set, the server will start with Coralogix tools disabled and print a warning.
+
+### 4. Rebuild After Path Update
+
+After updating the path or env, rebuild the project:
 
 ```bash
 npm run build
