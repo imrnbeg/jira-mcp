@@ -2,6 +2,10 @@
 
 A Model Context Protocol (MCP) server that integrates Jira with Claude Desktop, allowing you to fetch and view Jira issue details directly through Claude.
 
+<a href="https://glama.ai/mcp/servers/@imrnbeg/jira-mcp">
+  <img width="380" height="200" src="https://glama.ai/mcp/servers/@imrnbeg/jira-mcp/badge" alt="Jira Server MCP server" />
+</a>
+
 ## Features
 
 - 🔍 **Get Jira Issue Details**: Fetch comprehensive information about any Jira issue by its key
